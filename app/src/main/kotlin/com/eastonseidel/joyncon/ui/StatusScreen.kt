@@ -1,5 +1,7 @@
 package com.eastonseidel.joyncon.ui
 
+import android.hardware.BatteryState
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -7,12 +9,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -22,9 +27,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.eastonseidel.joyncon.service.ConnectionState
+import com.eastonseidel.joyncon.service.JoyConDeviceInfo
 import com.eastonseidel.joyncon.shizuku.BridgeClient
 import com.eastonseidel.joyncon.shizuku.ShizukuHelper
 import com.eastonseidel.joyncon.shizuku.ShizukuState
+import kotlinx.coroutines.delay
 
 @Composable
 fun StatusScreen(onStartService: () -> Unit, onStopService: () -> Unit) {
@@ -32,10 +39,19 @@ fun StatusScreen(onStartService: () -> Unit, onStopService: () -> Unit) {
     val shizukuState by ShizukuHelper.state.collectAsState()
     val bridgeStatus by BridgeClient.status.collectAsState()
     val connection by ConnectionState.state.collectAsState()
+    val details by ConnectionState.deviceDetails.collectAsState()
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            ConnectionState.rescan()
+            delay(15_000)
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -88,8 +104,8 @@ fun StatusScreen(onStartService: () -> Unit, onStopService: () -> Unit) {
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Joy-Cons", style = MaterialTheme.typography.titleMedium)
-                DeviceRow("Left", connection.leftSeen, bridgeStatus.left.grabbed)
-                DeviceRow("Right", connection.rightSeen, bridgeStatus.right.grabbed)
+                DeviceRow("Left", connection.leftSeen, bridgeStatus.left.grabbed, details.left)
+                DeviceRow("Right", connection.rightSeen, bridgeStatus.right.grabbed, details.right)
                 Text(modeLabel(connection.leftSeen, connection.rightSeen, bridgeStatus.uinputActive))
             }
         }
@@ -112,22 +128,56 @@ private val COLOR_PENDING = Color(0xFFFFC107)
 private val COLOR_OFF = Color(0xFF888888)
 
 @Composable
-private fun DeviceRow(label: String, seen: Boolean, bridgeGrabbed: Boolean) {
+private fun DeviceRow(label: String, seen: Boolean, bridgeGrabbed: Boolean, info: JoyConDeviceInfo?) {
     // Android's input-device list is the authority on presence: a Joy-Con that just dropped off
     // can't be "merged", even if the bridge hasn't reported the release yet.
     val grabbed = seen && bridgeGrabbed
-    StatusRow(
-        color = when {
-            grabbed -> COLOR_OK
-            seen -> COLOR_PENDING
-            else -> COLOR_OFF
-        },
-        text = "Joy-Con ($label): " + when {
-            grabbed -> "merged"
-            seen -> "connected, not yet grabbed"
-            else -> "not connected"
-        },
-    )
+    val statusText = when {
+        grabbed -> "merged"
+        seen -> "connected, not yet grabbed"
+        else -> "not connected"
+    }
+    val batteryText = if (seen) formatBattery(info) else null
+    val mainText = if (batteryText != null) {
+        "Joy-Con ($label): $statusText · $batteryText"
+    } else {
+        "Joy-Con ($label): $statusText"
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        StatusRow(
+            color = when {
+                grabbed -> COLOR_OK
+                seen -> COLOR_PENDING
+                else -> COLOR_OFF
+            },
+            text = mainText,
+        )
+        if (seen && info != null) {
+            val idText = "%04x:%04x".format(info.vendorId, info.productId)
+            val detailName = info.name.ifBlank { "Nintendo Switch Joy-Con" }
+            Text(
+                text = "$detailName · $idText",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 20.dp),
+            )
+        }
+    }
+}
+
+private fun formatBattery(info: JoyConDeviceInfo?): String? {
+    val pct = info?.batteryPercent ?: return null
+    val suffix = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        when (info.batteryStatus) {
+            BatteryState.STATUS_CHARGING -> " (Charging)"
+            BatteryState.STATUS_FULL -> " (Full)"
+            else -> ""
+        }
+    } else {
+        ""
+    }
+    return "$pct%$suffix"
 }
 
 @Composable
