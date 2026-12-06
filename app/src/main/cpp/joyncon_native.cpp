@@ -12,8 +12,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <poll.h>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <string>
@@ -64,7 +66,7 @@ struct DeviceCtx {
 };
 
 struct StickCal {
-    int deadzonePercent = 12;
+    int deadzonePercent = 5;
     bool invertX = false;
     bool invertY = false;
 };
@@ -76,12 +78,22 @@ struct MapEntry {
     std::string output;
 };
 
-enum class OutKind { KEY, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, STICK_LX, STICK_LY, STICK_RX, STICK_RY,
+enum class OutKind { NONE, KEY, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, STICK_LX, STICK_LY, STICK_RX, STICK_RY,
                       TRIGGER_L_AXIS, TRIGGER_R_AXIS };
 
 struct OutputSpec {
-    OutKind kind;
+    OutKind kind = OutKind::NONE;
     int keyCode = 0;
+};
+
+constexpr int MAX_KEY_CODES = 768;
+constexpr int MAX_ABS_CODES = 64;
+
+struct MappingTables {
+    OutputSpec keyLut[2][MAX_KEY_CODES]{};
+    OutputSpec absLut[2][MAX_ABS_CODES]{};
+    StickCal leftCal{};
+    StickCal rightCal{};
 };
 
 DeviceCtx g_left, g_right;
@@ -89,10 +101,11 @@ std::mutex g_state_mutex;
 
 int g_uinput_fd = -1;
 std::atomic<bool> g_uinput_active{false};
+std::mutex g_uinput_mutex;
 std::string g_last_error;
 
-std::vector<MapEntry> g_mapping;
-StickCal g_leftCal, g_rightCal;
+MappingTables g_tables;
+std::atomic<uint64_t> g_mapping_version{0};
 std::mutex g_mapping_mutex;
 
 std::atomic<bool> g_dpad_up{false}, g_dpad_down{false}, g_dpad_left{false}, g_dpad_right{false};
@@ -242,10 +255,24 @@ void parse_mapping(const std::string &json) {
     StickCal lc = parse_cal("leftCal");
     StickCal rc = parse_cal("rightCal");
 
+    MappingTables newTables{};
+    newTables.leftCal = lc;
+    newTables.rightCal = rc;
+    for (const auto &e : newMapping) {
+        if (e.output.empty() || e.output == "UNMAPPED") continue;
+        OutputSpec spec;
+        if (!output_spec_for(e.output, spec)) continue;
+        int r = (e.role == ROLE_RIGHT) ? ROLE_RIGHT : ROLE_LEFT;
+        if (e.rawType == 0 && e.rawCode >= 0 && e.rawCode < MAX_KEY_CODES) {
+            newTables.keyLut[r][e.rawCode] = spec;
+        } else if (e.rawType == 1 && e.rawCode >= 0 && e.rawCode < MAX_ABS_CODES) {
+            newTables.absLut[r][e.rawCode] = spec;
+        }
+    }
+
     std::lock_guard<std::mutex> lock(g_mapping_mutex);
-    g_mapping = std::move(newMapping);
-    g_leftCal = lc;
-    g_rightCal = rc;
+    g_tables = newTables;
+    g_mapping_version.fetch_add(1, std::memory_order_release);
 }
 
 std::string enumerate_codes_json(int fd) {
@@ -349,74 +376,69 @@ bool try_open_and_identify(int role, int &outFd, std::string &outName, std::map<
     return found;
 }
 
-void emit(int type, int code, int value) {
-    if (g_uinput_fd < 0) return;
+inline void queue_event(std::vector<struct input_event> &buf, int type, int code, int value) {
     struct input_event ev{};
     ev.type = type;
     ev.code = code;
     ev.value = value;
-    ssize_t written = write(g_uinput_fd, &ev, sizeof(ev));
-    (void) written;
+    buf.push_back(ev);
 }
 
-void update_hat_x() {
-    int v = g_dpad_right.load() ? 1 : (g_dpad_left.load() ? -1 : 0);
-    emit(EV_ABS, ABS_HAT0X, v);
-    emit(EV_SYN, SYN_REPORT, 0);
-}
-
-void update_hat_y() {
-    int v = g_dpad_down.load() ? 1 : (g_dpad_up.load() ? -1 : 0);
-    emit(EV_ABS, ABS_HAT0Y, v);
-    emit(EV_SYN, SYN_REPORT, 0);
-}
-
-std::string find_output_for(int role, int rawType, int code) {
-    std::lock_guard<std::mutex> lock(g_mapping_mutex);
-    for (auto &e : g_mapping) {
-        if (e.role == role && e.rawType == rawType && e.rawCode == code) return e.output;
+void flush_frame(std::vector<struct input_event> &buf) {
+    if (buf.empty()) return;
+    queue_event(buf, EV_SYN, SYN_REPORT, 0);
+    std::lock_guard<std::mutex> lock(g_uinput_mutex);
+    if (g_uinput_fd >= 0) {
+        ssize_t written = write(g_uinput_fd, buf.data(), buf.size() * sizeof(struct input_event));
+        (void) written;
     }
-    return "";
+    buf.clear();
 }
 
-void handle_key(int role, int code, int value) {
+void queue_hat_x(std::vector<struct input_event> &buf) {
+    int v = g_dpad_right.load() ? 1 : (g_dpad_left.load() ? -1 : 0);
+    queue_event(buf, EV_ABS, ABS_HAT0X, v);
+}
+
+void queue_hat_y(std::vector<struct input_event> &buf) {
+    int v = g_dpad_down.load() ? 1 : (g_dpad_up.load() ? -1 : 0);
+    queue_event(buf, EV_ABS, ABS_HAT0Y, v);
+}
+
+void handle_key(int role, int code, int value, const MappingTables &tables, std::vector<struct input_event> &buf) {
     if (value == 2) return; // ignore autorepeat
-    std::string outName = find_output_for(role, 0, code);
-    if (outName.empty() || outName == "UNMAPPED") return;
-    OutputSpec spec;
-    if (!output_spec_for(outName, spec)) return;
+    if (code < 0 || code >= MAX_KEY_CODES) return;
+    const OutputSpec &spec = tables.keyLut[role][code];
+    if (spec.kind == OutKind::NONE) return;
     bool pressed = value != 0;
     switch (spec.kind) {
         case OutKind::KEY:
-            emit(EV_KEY, spec.keyCode, pressed ? 1 : 0);
-            emit(EV_SYN, SYN_REPORT, 0);
+            queue_event(buf, EV_KEY, spec.keyCode, pressed ? 1 : 0);
             break;
-        case OutKind::DPAD_UP: g_dpad_up = pressed; update_hat_y(); break;
-        case OutKind::DPAD_DOWN: g_dpad_down = pressed; update_hat_y(); break;
-        case OutKind::DPAD_LEFT: g_dpad_left = pressed; update_hat_x(); break;
-        case OutKind::DPAD_RIGHT: g_dpad_right = pressed; update_hat_x(); break;
+        case OutKind::DPAD_UP: g_dpad_up = pressed; queue_hat_y(buf); break;
+        case OutKind::DPAD_DOWN: g_dpad_down = pressed; queue_hat_y(buf); break;
+        case OutKind::DPAD_LEFT: g_dpad_left = pressed; queue_hat_x(buf); break;
+        case OutKind::DPAD_RIGHT: g_dpad_right = pressed; queue_hat_x(buf); break;
         case OutKind::TRIGGER_L_AXIS:
-            emit(EV_ABS, ABS_BRAKE, pressed ? 255 : 0);
-            emit(EV_SYN, SYN_REPORT, 0);
+            queue_event(buf, EV_ABS, ABS_BRAKE, pressed ? 255 : 0);
             break;
         case OutKind::TRIGGER_R_AXIS:
-            emit(EV_ABS, ABS_GAS, pressed ? 255 : 0);
-            emit(EV_SYN, SYN_REPORT, 0);
+            queue_event(buf, EV_ABS, ABS_GAS, pressed ? 255 : 0);
             break;
         default: break;
     }
 }
 
-void handle_abs(int role, int code, int value, DeviceCtx &ctx) {
-    std::string outName = find_output_for(role, 1, code);
-    if (outName.empty() || outName == "UNMAPPED") return;
-    OutputSpec spec;
-    if (!output_spec_for(outName, spec)) return;
+void handle_abs(int role, int code, int value, DeviceCtx &ctx, const MappingTables &tables,
+                std::vector<struct input_event> &buf) {
+    if (code < 0 || code >= MAX_ABS_CODES) return;
+    const OutputSpec &spec = tables.absLut[role][code];
+    if (spec.kind == OutKind::NONE) return;
 
-    if (spec.kind == OutKind::DPAD_UP) { g_dpad_up = value < 0; update_hat_y(); return; }
-    if (spec.kind == OutKind::DPAD_DOWN) { g_dpad_down = value > 0; update_hat_y(); return; }
-    if (spec.kind == OutKind::DPAD_LEFT) { g_dpad_left = value < 0; update_hat_x(); return; }
-    if (spec.kind == OutKind::DPAD_RIGHT) { g_dpad_right = value > 0; update_hat_x(); return; }
+    if (spec.kind == OutKind::DPAD_UP) { g_dpad_up = value < 0; queue_hat_y(buf); return; }
+    if (spec.kind == OutKind::DPAD_DOWN) { g_dpad_down = value > 0; queue_hat_y(buf); return; }
+    if (spec.kind == OutKind::DPAD_LEFT) { g_dpad_left = value < 0; queue_hat_x(buf); return; }
+    if (spec.kind == OutKind::DPAD_RIGHT) { g_dpad_right = value > 0; queue_hat_x(buf); return; }
 
     int minIn = -32767, maxIn = 32767;
     auto it = ctx.absInfo.find(code);
@@ -429,12 +451,9 @@ void handle_abs(int role, int code, int value, DeviceCtx &ctx) {
     double norm = (double) (value - minIn) / (double) (maxIn - minIn);
     double centered = norm * 2.0 - 1.0;
 
-    StickCal cal;
     bool isX = (spec.kind == OutKind::STICK_LX || spec.kind == OutKind::STICK_RX);
-    {
-        std::lock_guard<std::mutex> lock(g_mapping_mutex);
-        cal = (spec.kind == OutKind::STICK_LX || spec.kind == OutKind::STICK_LY) ? g_leftCal : g_rightCal;
-    }
+    const StickCal &cal = (spec.kind == OutKind::STICK_LX || spec.kind == OutKind::STICK_LY)
+                          ? tables.leftCal : tables.rightCal;
     if (isX && cal.invertX) centered = -centered;
     if (!isX && cal.invertY) centered = -centered;
 
@@ -451,12 +470,24 @@ void handle_abs(int role, int code, int value, DeviceCtx &ctx) {
                 : (spec.kind == OutKind::STICK_LY) ? ABS_Y
                 : (spec.kind == OutKind::STICK_RX) ? ABS_Z
                 : ABS_RZ;
-    emit(EV_ABS, outCode, outVal);
-    emit(EV_SYN, SYN_REPORT, 0);
+    queue_event(buf, EV_ABS, outCode, outVal);
 }
 
 void reader_loop(DeviceCtx *ctx, int role) {
+    setpriority(PRIO_PROCESS, 0, -16);
+    MappingTables localTables{};
+    uint64_t localVer = 0;
+    std::vector<struct input_event> frameBuf;
+    frameBuf.reserve(32);
+
     while (ctx->running.load()) {
+        uint64_t curVer = g_mapping_version.load(std::memory_order_acquire);
+        if (curVer != localVer) {
+            std::lock_guard<std::mutex> lock(g_mapping_mutex);
+            localTables = g_tables;
+            localVer = g_mapping_version.load(std::memory_order_relaxed);
+        }
+
         int fd = ctx->fd.load();
         if (fd < 0) break;
         struct pollfd pfd{};
@@ -470,13 +501,23 @@ void reader_loop(DeviceCtx *ctx, int role) {
         if (rc == 0) continue;
         if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
         if (pfd.revents & POLLIN) {
-            struct input_event ev{};
+            struct input_event evs[64];
             while (true) {
-                ssize_t n = read(fd, &ev, sizeof(ev));
-                if (n != (ssize_t) sizeof(ev)) break;
-                if (ev.type == EV_KEY) handle_key(role, ev.code, ev.value);
-                else if (ev.type == EV_ABS) handle_abs(role, ev.code, ev.value, *ctx);
+                ssize_t n = read(fd, evs, sizeof(evs));
+                if (n <= 0) break;
+                size_t count = (size_t) n / sizeof(struct input_event);
+                for (size_t i = 0; i < count; i++) {
+                    const struct input_event &ev = evs[i];
+                    if (ev.type == EV_KEY) {
+                        handle_key(role, ev.code, ev.value, localTables, frameBuf);
+                    } else if (ev.type == EV_ABS) {
+                        handle_abs(role, ev.code, ev.value, *ctx, localTables, frameBuf);
+                    } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                        flush_frame(frameBuf);
+                    }
+                }
             }
+            flush_frame(frameBuf);
         }
     }
     {
@@ -547,10 +588,10 @@ bool create_uinput_device() {
         asetup.absinfo.fuzz = 0;
         ioctl(fd, UI_ABS_SETUP, &asetup);
     };
-    setup_abs(ABS_X, -32767, 32767, 1000);
-    setup_abs(ABS_Y, -32767, 32767, 1000);
-    setup_abs(ABS_Z, -32767, 32767, 1000);
-    setup_abs(ABS_RZ, -32767, 32767, 1000);
+    setup_abs(ABS_X, -32767, 32767, 0);
+    setup_abs(ABS_Y, -32767, 32767, 0);
+    setup_abs(ABS_Z, -32767, 32767, 0);
+    setup_abs(ABS_RZ, -32767, 32767, 0);
     setup_abs(ABS_HAT0X, -1, 1, 0);
     setup_abs(ABS_HAT0Y, -1, 1, 0);
     // min == 0 is what makes Android/Unity read these as unidirectional trigger axes (0.0-1.0)
@@ -566,12 +607,14 @@ bool create_uinput_device() {
         return false;
     }
 
+    std::lock_guard<std::mutex> lock(g_uinput_mutex);
     g_uinput_fd = fd;
     g_uinput_active = true;
     return true;
 }
 
 void destroy_uinput_device() {
+    std::lock_guard<std::mutex> lock(g_uinput_mutex);
     if (g_uinput_fd >= 0) {
         ioctl(g_uinput_fd, UI_DEV_DESTROY);
         close(g_uinput_fd);

@@ -8,15 +8,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,6 +36,7 @@ import com.eastonseidel.joyncon.model.LogicalOutput
 import com.eastonseidel.joyncon.model.MappingEntry
 import com.eastonseidel.joyncon.model.RawCodeType
 import com.eastonseidel.joyncon.model.RemapConfig
+import com.eastonseidel.joyncon.model.StickCalibration
 import com.eastonseidel.joyncon.shizuku.BridgeClient
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -74,6 +79,32 @@ fun RemapScreen() {
         HorizontalDivider()
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            item {
+                StickCalibrationCard(
+                    left = config.leftStickCalibration,
+                    right = config.rightStickCalibration,
+                    onLiveUpdate = { newLeft, newRight ->
+                        val updated = config.copy(
+                            leftStickCalibration = newLeft,
+                            rightStickCalibration = newRight,
+                        )
+                        BridgeClient.updateMapping(MappingJson.encode(updated))
+                    },
+                    onCommit = { newLeft, newRight ->
+                        val updated = config.copy(
+                            leftStickCalibration = newLeft,
+                            rightStickCalibration = newRight,
+                        )
+                        scope.launch {
+                            repo.save(updated)
+                            BridgeClient.updateMapping(MappingJson.encode(updated))
+                        }
+                    },
+                )
+            }
+            item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+            item { Text("Button & Axis Mapping", style = MaterialTheme.typography.titleSmall) }
+
             items(config.entries) { entry ->
                 MappingRow(entry) { newOutput ->
                     val updated = config.with(entry.copy(output = newOutput))
@@ -97,6 +128,74 @@ fun RemapScreen() {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun StickCalibrationCard(
+    left: StickCalibration,
+    right: StickCalibration,
+    onLiveUpdate: (StickCalibration, StickCalibration) -> Unit,
+    onCommit: (StickCalibration, StickCalibration) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Stick Calibration", style = MaterialTheme.typography.titleMedium)
+            StickCalibrationSection(
+                title = "Left Stick",
+                calibration = left,
+                onLiveChange = { onLiveUpdate(it, right) },
+                onCommit = { onCommit(it, right) },
+            )
+            HorizontalDivider()
+            StickCalibrationSection(
+                title = "Right Stick",
+                calibration = right,
+                onLiveChange = { onLiveUpdate(left, it) },
+                onCommit = { onCommit(left, it) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun StickCalibrationSection(
+    title: String,
+    calibration: StickCalibration,
+    onLiveChange: (StickCalibration) -> Unit,
+    onCommit: (StickCalibration) -> Unit,
+) {
+    var deadzone by remember(calibration.deadzonePercent) { mutableIntStateOf(calibration.deadzonePercent) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("$title · Deadzone: $deadzone%", style = MaterialTheme.typography.bodyMedium)
+        Slider(
+            value = deadzone.toFloat(),
+            onValueChange = { value ->
+                val next = value.toInt().coerceIn(0, 30)
+                if (next != deadzone) {
+                    deadzone = next
+                    onLiveChange(calibration.copy(deadzonePercent = next))
+                }
+            },
+            onValueChangeFinished = {
+                onCommit(calibration.copy(deadzonePercent = deadzone))
+            },
+            valueRange = 0f..30f,
+            steps = 29,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = calibration.invertX,
+                onClick = { onCommit(calibration.copy(deadzonePercent = deadzone, invertX = !calibration.invertX)) },
+                label = { Text("Invert X") },
+            )
+            FilterChip(
+                selected = calibration.invertY,
+                onClick = { onCommit(calibration.copy(deadzonePercent = deadzone, invertY = !calibration.invertY)) },
+                label = { Text("Invert Y") },
+            )
         }
     }
 }

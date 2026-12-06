@@ -12,7 +12,7 @@ data class MappingEntry(
 
 @Serializable
 data class StickCalibration(
-    val deadzonePercent: Int = 12,
+    val deadzonePercent: Int = 5,
     val invertX: Boolean = false,
     val invertY: Boolean = false,
 )
