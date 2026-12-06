@@ -396,11 +396,11 @@ void handle_key(int role, int code, int value) {
         case OutKind::DPAD_LEFT: g_dpad_left = pressed; update_hat_x(); break;
         case OutKind::DPAD_RIGHT: g_dpad_right = pressed; update_hat_x(); break;
         case OutKind::TRIGGER_L_AXIS:
-            emit(EV_ABS, ABS_Z, pressed ? 255 : 0);
+            emit(EV_ABS, ABS_BRAKE, pressed ? 255 : 0);
             emit(EV_SYN, SYN_REPORT, 0);
             break;
         case OutKind::TRIGGER_R_AXIS:
-            emit(EV_ABS, ABS_RZ, pressed ? 255 : 0);
+            emit(EV_ABS, ABS_GAS, pressed ? 255 : 0);
             emit(EV_SYN, SYN_REPORT, 0);
             break;
         default: break;
@@ -449,8 +449,8 @@ void handle_abs(int role, int code, int value, DeviceCtx &ctx) {
     int outVal = (int) std::lround(centered * 32767.0);
     int outCode = (spec.kind == OutKind::STICK_LX) ? ABS_X
                 : (spec.kind == OutKind::STICK_LY) ? ABS_Y
-                : (spec.kind == OutKind::STICK_RX) ? ABS_RX
-                : ABS_RY;
+                : (spec.kind == OutKind::STICK_RX) ? ABS_Z
+                : ABS_RZ;
     emit(EV_ABS, outCode, outVal);
     emit(EV_SYN, SYN_REPORT, 0);
 }
@@ -520,7 +520,7 @@ bool create_uinput_device() {
     }
 
     ioctl(fd, UI_SET_EVBIT, EV_ABS);
-    for (int code : {ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_HAT0X, ABS_HAT0Y, ABS_Z, ABS_RZ}) {
+    for (int code : {ABS_X, ABS_Y, ABS_Z, ABS_RZ, ABS_HAT0X, ABS_HAT0Y, ABS_BRAKE, ABS_GAS}) {
         ioctl(fd, UI_SET_ABSBIT, code);
     }
 
@@ -549,14 +549,14 @@ bool create_uinput_device() {
     };
     setup_abs(ABS_X, -32767, 32767, 1000);
     setup_abs(ABS_Y, -32767, 32767, 1000);
-    setup_abs(ABS_RX, -32767, 32767, 1000);
-    setup_abs(ABS_RY, -32767, 32767, 1000);
+    setup_abs(ABS_Z, -32767, 32767, 1000);
+    setup_abs(ABS_RZ, -32767, 32767, 1000);
     setup_abs(ABS_HAT0X, -1, 1, 0);
     setup_abs(ABS_HAT0Y, -1, 1, 0);
     // min == 0 is what makes Android/Unity read these as unidirectional trigger axes (0.0-1.0)
     // rather than a symmetric joystick axis (-1.0-1.0).
-    setup_abs(ABS_Z, 0, 255, 0);
-    setup_abs(ABS_RZ, 0, 255, 0);
+    setup_abs(ABS_BRAKE, 0, 255, 0);
+    setup_abs(ABS_GAS, 0, 255, 0);
 
     if (ioctl(fd, UI_DEV_CREATE) < 0) {
         std::lock_guard<std::mutex> lock(g_state_mutex);
